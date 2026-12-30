@@ -1,0 +1,11 @@
+method,estimate,lower,upper,probability
+Maximum likelihood,Inf,0.770,Inf,1.0000
+Expected a = 1/4,2.038,0.566,4.883,0.9895
+Expected a = 1/2,1.743,0.461,3.733,0.9769
+Expected a = 1,1.441,0.333,2.879,0.9510
+Observed a = 1/2,1.773,0.466,3.791,0.9788
+Combined,1.714,0.458,3.677,0.9750
+Combined + L/79^2,1.712,0.457,3.669,0.9749
+Adjusted score,1.659,,,0.9714
+Empirical N = n,2.942,0.748,18.066,0.9993
+Empirical N = n^0.5,2.261,0.665,6.643,0.9939

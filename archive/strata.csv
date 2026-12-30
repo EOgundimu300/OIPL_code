@@ -1,0 +1,4 @@
+link,setting,n,stratum,percent,mean_error_E
+probit,2,25,complete,6.98,2.14
+probit,2,25,quasi-complete,7.43,0.68
+probit,2,25,overlap,85.59,-0.131

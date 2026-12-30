@@ -1,55 +1,65 @@
-## Binomial-regression likelihoods, determinant penalties and adjusted scores.
-## The expected-information penalty uses i(beta). The observed-information
-## penalty uses j(beta) on its positive-definite domain. The search returns
-## the highest accepted local maximum among its starting values.
-## Load with source("obsinfo_core.R"). Only standard R packages are required.
+## Binomial-regression likelihoods, determinant penalties and adjusted scores for
+##   Ogundimu and Nadhrah, "Finiteness, moments and bias in penalized binomial
+##   regression".
+## In the comments i and j denote the expected and observed information matrices,
+## written I and J in the article, and l denotes the log-likelihood. A criterion
+## involving j is defined where j is positive definite. A search returns the
+## highest accepted local maximum among its starting values, which need not be
+## the global maximum. Load with source("obsinfo_core.R"). Only standard R
+## packages are required.
 ##
 ## Quick start
-##   fit <- obsinfo_fit(y ~ x1 + x2, data = d, link = "probit", method = "O")
+##   fit <- obsinfo_fit(y ~ x1 + x2, data = d, link = "probit", method = "C",
+##                      lambda = 1 / nrow(d)^2)
 ##   fit; summary(fit)               # estimates, Wald tests, diagnostics
-##   confint(fit)                    # penalized-profile confidence sets
+##   confint(fit)                    # penalized-profile sets
 ##   confint(fit, type = "wald")     # Wald intervals
 ##   predict(fit, newdata, type = "response")
 ## The response is binary (0/1, logical or a two-level factor) or
-## cbind(successes, failures). method: "O" (observed-information penalty,
-## default), "E" (expected-information penalty), "A" (Firth's adjusted score),
-## "ML" (maximum likelihood; only when the data overlap). See Section 10.
+## cbind(successes, failures). The methods are "E" and "O" (half the
+## log-determinant of expected and observed information), "C" (the combined
+## penalty P*, or P* + lambda L of Theorem 4 when lambda > 0), "A" (Firth's
+## adjusted score) and "ML" (maximum likelihood, only when the data overlap).
+## Details are given at the start of part 10.
 ##
-## Sections
+## Parts of this file
 ##   1. Numerical utilities
 ##   2. Links: logit, probit, cloglog, loglog, cauchit
 ##   3. Model, penalized criteria and Firth's adjusted score
 ##   4. Optimization: trust region, quasi-Fisher scoring, Newton refinement
-##   5. Protocol design, starts, multistart fitting, selection, inference
-##   6. First-order biases, control variate, exact intercept-only means
+##   5. Simulation settings, starts, multistart fitting, selection, inference
+##   6. First-order biases and control variate
 ##   7. Separation by linear programming
-##   8. Penalized-profile confidence sets
+##   8. Penalized-profile sets
 ##   9. Independent re-evaluation by singular value decompositions
 ##  10. Data analysis interface: obsinfo_fit() and its methods
 ##
 ## Main functions
-##   obsinfo_fit(formula, data, link, method)  fit from a formula; methods
-##                                        print, summary, coef, vcov, predict,
-##                                        confint
-##   bp_model(X, y, m, link)              data and inverse link
+##   obsinfo_fit(formula, data, link, method, a, lambda, starts)
+##                                        fit from a formula; methods print,
+##                                        summary, coef, vcov, predict, confint
+##   bp_model(X, y, m, link, lambda)      data, inverse link and lambda
 ##   bp_eval(model, beta, type, a, level) value, gradient (level 1) and Hessian
 ##                                        (level 2) of a criterion:
-##       "ML" l;  "E" l + a log det i;  "O" l + a log det j (on j > 0);
-##       "Ri", "Rj" l - tr(j^{-1} e)/2 + a log det i or j, with a = 1/N
+##       "ML" l;  "E" l + a log det i;  "O" l + a log det j;
+##       "C"  l + 2a log det i - a log det j;
+##       "Ri", "Rj" l - tr(j^{-1} e)/2 + a log det i or j, with a = 1/N;
+##       each with lambda L added if lambda > 0 in bp_model()
 ##   bp_adjscore(model, beta, jacobian)   Firth's S + A and its Jacobian
-##   fit_criterion_protocol()             protocol fit of a criterion; $history
-##                                        holds every candidate of every stage
+##   fit_criterion_protocol()             multistart fit of a criterion with the
+##                                        rescue steps; $history holds every
+##                                        candidate of every stage
 ##   fit_criterion_search()               the same plus, under separation, starts
 ##                                        along the separating direction
-##   fit_adjscore_protocol()              protocol solution of S + A = 0
+##   fit_adjscore_protocol()              multistart solution of S + A = 0
 ##   fit_criterion(), fit_adjscore()      multistart fits without rescue
-##   profile_stat(), profile_set()        profile statistic; confidence set
+##   profile_stat(), profile_set()        profile statistic; profile set
 ##   wald_ci(), stable_reevaluation()     Wald intervals; SVD re-evaluation
 ##   separation_check()                   complete, quasi-complete or overlap
-##   first_order_bias()                   b_ML, b^E_a, b^O_a, displacement
-##   exact_bias_intercept()               exact means, intercept-only models
+##   first_order_bias()                   first-order biases (Theorem 3)
 ##   protocol_design(), protocol_truth, protocol_starts()
-##   logdet_cauchy_binet()                independent log-determinant check
+##                                        covariates, coefficients and starting
+##                                        values of the simulations (Appendix S3)
 
 
 ## =============================================================================
@@ -131,31 +141,6 @@ logdet_derivs <- function(X, f, c1, c2 = NULL) {
   out
 }
 
-## Independent check of log det(X' diag(w) X) by the Cauchy-Binet formula
-## (Supplementary Section D.3): the determinant is the sum over p-subsets S of rows
-## of det(X_S)^2 prod_{i in S} w_i, accumulated on the log scale with signs, so
-## that signed (cauchit) weights are allowed. Returns NA if the sum is not
-## positive. A positive sum does not establish positive definiteness when some
-## weights are negative; check that separately (chol_equil). choose(n, p)
-## subsets: for small designs only.
-logdet_cauchy_binet <- function(X, w) {
-  X <- as.matrix(X)
-  S <- utils::combn(nrow(X), ncol(X))
-  ld <- numeric(ncol(S)); sg <- numeric(ncol(S))
-  for (k in seq_len(ncol(S))) {
-    idx <- S[, k]
-    ld[k] <- 2 * as.numeric(determinant(X[idx, , drop = FALSE], logarithm = TRUE)$modulus) +
-      sum(log(abs(w[idx])))
-    sg[k] <- prod(sign(w[idx]))
-  }
-  keep <- is.finite(ld)
-  if (!any(keep)) return(NA_real_)
-  mx <- max(ld[keep])
-  tot <- sum(sg[keep] * exp(ld[keep] - mx))
-  if (!isTRUE(tot > 0)) return(NA_real_)
-  mx + log(tot)
-}
-
 ## Symmetric inverse square root of a symmetric positive definite matrix;
 ## NULL if the matrix is not finite or not positive definite.
 isqrt_sym <- function(M) {
@@ -182,7 +167,7 @@ chol_quadform <- function(f, v) {
 ## =============================================================================
 ## Inverse links G for binomial-response GLMs and the per-observation
 ## quantities used by the likelihood, the two information matrices and
-## their derivatives. Notation follows the paper:
+## their derivatives. The notation follows the article, with Gbar = 1 - G:
 ##   r1 = g/G, r0 = g/Gbar,
 ##   psi1 = -(log G)'', psi0 = -(log Gbar)''   (observed weights),
 ##   omega = g^2/(G Gbar)                       (expected weight),
@@ -269,7 +254,7 @@ link_logit <- function() {
 ## ---------------------------------------------------------------------------
 ## Probit. With u the signed predictor and v = -u > 0 in the lower tail,
 ## nu(v) = phi(v)/{1 - Phi(v)} - v = 1/(v + 2/(v + 3/(v + ...))) (Laplace's
-## continued fraction). By Lemma 1, psi(u) = 1 - var(Z | Z > v) and, since the
+## continued fraction). Here psi(u) = 1 - var(Z | Z > v) and, since the
 ## excess Z - v given Z > v forms an exponential family in -v with mean nu(v),
 ## psi(u) = 1 + nu'(v),  psi'(u) = -nu''(v),  psi''(u) = nu'''(v),
 ## and r(u) = phi(u)/Phi(u) = v + nu(v). For u < -3 these are evaluated by a
@@ -507,7 +492,7 @@ link_loglog <- function() {
 ## ---------------------------------------------------------------------------
 ## Cauchit, G = 1/2 + arctan(eta)/pi. pcauchy evaluates both tails through
 ## arctan(1/eta), so lG and lGb are accurate. Generic psi formulas; psi1 is
-## negative on (-Inf, eta_c), eta_c ~ -0.4290 (Proposition 1(e)).
+## negative on (-Inf, eta_c), eta_c ~ -0.4290.
 link_cauchit <- function() {
   base <- function(eta) {
     lG <- pcauchy(eta, log.p = TRUE)
@@ -537,16 +522,22 @@ make_link <- function(name = c("probit", "logit", "cloglog", "loglog", "cauchit"
 ## 3. Model, penalized criteria and Firth's adjusted score
 ## =============================================================================
 ## Binomial-response GLM y_i ~ Bin(m_i, G(x_i' beta)): log-likelihood, score,
-## information matrices, the penalized criteria of the paper and Firth's
+## information matrices, the penalized criteria of the article and Firth's
 ## adjusted score, with analytic first and second derivatives.
 ##
 ## Criteria (type), with multiplier a:
 ##   "ML" : l(beta)
 ##   "E"  : l(beta) + a log det i(beta)                      (l^E(.; a))
 ##   "O"  : l(beta) + a log det j(beta),   on D = {j > 0}    (l^O(.; a))
+##   "C"  : l(beta) + 2a log det i(beta) - a log det j(beta), on D
+##          (a = 1/2 gives the combined penalty P*)
 ##   "Ri" : l(beta) - tr{j^{-1} e}/2 + a log det i(beta), on D   (l^R_i, a = 1/N)
 ##   "Rj" : l(beta) - tr{j^{-1} e}/2 + a log det j(beta), on D   (l^R_j, a = 1/N)
 ## "Ri" with a = 0 is the unpenalized empirical bias-reducing objective.
+## If lambda > 0 in bp_model(), lambda L with L = sum_i m_i log{G(1 - G)} is
+## added to each criterion: lambda m_i successes and lambda m_i failures in the
+## log-likelihood only. Both information matrices use the original data.
+## "C" with a = 1/2 and lambda > 0 is the criterion of Theorem 4.
 ##
 ## Per-observation derivatives with respect to eta_i:
 ##   score       u_i  = y_i r1 - (m_i - y_i) r0,         u_i' = -w_i
@@ -554,7 +545,7 @@ make_link <- function(name = c("probit", "logit", "cloglog", "loglog", "cauchit"
 ##   expected    k_i  = m_i omega
 ##   empirical   u_i^2, with (u^2)' = -2 u w, (u^2)'' = 2 w^2 - 2 u w'.
 
-bp_model <- function(X, y, m = NULL, link = "probit") {
+bp_model <- function(X, y, m = NULL, link = "probit", lambda = 0) {
   X <- as.matrix(X)
   if (!is.numeric(X) || !all(is.finite(X))) stop("X must be a finite numeric matrix")
   storage.mode(X) <- "double"
@@ -565,9 +556,10 @@ bp_model <- function(X, y, m = NULL, link = "probit") {
   if (any(!is.finite(y)) || any(!is.finite(m))) stop("y and m must be finite")
   if (any(m < 1) || any(m != round(m))) stop("m must contain positive integers")
   if (any(y < 0) || any(y > m) || any(y != round(y))) stop("y must be integers in [0, m]")
+  if (length(lambda) != 1L || !is.finite(lambda) || lambda < 0) stop("lambda must be a single nonnegative number")
   if (qr(X)$rank < p) stop("X must have full column rank")
   L <- if (is.character(link)) make_link(link) else link
-  list(X = X, y = y, m = m, n0 = m - y, link = L, n = n, p = p)
+  list(X = X, y = y, m = m, n0 = m - y, link = L, n = n, p = p, lambda = lambda)
 }
 
 ## Gradient and Hessian of T(beta) = tr{j^{-1} e}/2, given the factor fj of j
@@ -606,7 +598,7 @@ empirical_T_derivs <- function(X, fj, u, w, w1, w2 = NULL) {
 ## requested quantity is not finite), value, loglik, penalty = value - loglik,
 ## grad, hess, for "Ri" and "Rj" trace_term = -tr{j^{-1} e}/2, and, for
 ## level >= 1, iexp = i(beta) (used to standardize gradients).
-bp_eval <- function(model, beta, type = c("ML", "E", "O", "Ri", "Rj"),
+bp_eval <- function(model, beta, type = c("ML", "E", "O", "C", "Ri", "Rj"),
                     a = 0.5, level = 2L) {
   type <- match.arg(type)
   fail <- list(ok = FALSE, value = -Inf)
@@ -617,9 +609,11 @@ bp_eval <- function(model, beta, type = c("ML", "E", "O", "Ri", "Rj"),
   ll <- sum(cmul(y, b$lG)) + sum(cmul(n0, b$lGb))
   if (!is.finite(ll)) return(fail)
 
-  obs_pen <- type %in% c("O", "Rj")
+  obs_pen <- type %in% c("O", "C", "Rj")
   emp <- type %in% c("Ri", "Rj")
-  exp_pen <- type %in% c("E", "Ri")
+  exp_pen <- type %in% c("E", "C", "Ri")
+  a_i <- if (type == "C") 2 * a else a                # multiplier of log det i
+  a_j <- if (type == "C") -a else a                   # multiplier of log det j
   need_psi <- obs_pen || emp || level >= 2L
   pd <- if (obs_pen || emp) level else 0L
   if (need_psi) {
@@ -643,17 +637,23 @@ bp_eval <- function(model, beta, type = c("ML", "E", "O", "Ri", "Rj"),
     out$iexp <- crossprod(X, kexp * X)
   }
   if (level >= 2L) out$hess <- -crossprod(X, w * X)
+  if (model$lambda > 0) {                             # lambda L
+    lm <- model$lambda * model$m
+    out$penalty <- sum(lm * (b$lG + b$lGb))
+    if (level >= 1L) out$grad <- out$grad + drop(crossprod(X, lm * (b$r1 - b$r0)))
+    if (level >= 2L) out$hess <- out$hess - crossprod(X, (lm * (p1$v + p0$v)) * X)
+  }
 
   if (exp_pen) {
     fi <- wcp_factor(X, kexp, need_Z = level >= 1L)
     if (is.null(fi)) return(fail)
-    pen <- a * fi$logdet
+    pen <- a_i * fi$logdet
     if (level >= 1L) {
       k1 <- cmul(kexp, lo$d1)                  # 0 where omega underflows
       k2 <- if (level >= 2L) cmul(kexp, lo$d2 + lo$d1 * lo$d1)
       dd <- logdet_derivs(X, fi, k1, k2)
-      out$grad <- out$grad + a * dd$grad
-      if (level >= 2L) out$hess <- out$hess + a * dd$hess
+      out$grad <- out$grad + a_i * dd$grad
+      if (level >= 2L) out$hess <- out$hess + a_i * dd$hess
     }
     out$penalty <- out$penalty + pen
   }
@@ -661,11 +661,11 @@ bp_eval <- function(model, beta, type = c("ML", "E", "O", "Ri", "Rj"),
     fj <- wcp_factor(X, w, need_Z = emp || level >= 1L)
     if (is.null(fj)) return(fail)                       # outside D
     if (obs_pen) {
-      out$penalty <- out$penalty + a * fj$logdet
+      out$penalty <- out$penalty + a_j * fj$logdet
       if (level >= 1L) {
         dd <- logdet_derivs(X, fj, w1, if (level >= 2L) w2)
-        out$grad <- out$grad + a * dd$grad
-        if (level >= 2L) out$hess <- out$hess + a * dd$hess
+        out$grad <- out$grad + a_j * dd$grad
+        if (level >= 2L) out$hess <- out$hess + a_j * dd$hess
       }
     }
     if (emp) {
@@ -1070,12 +1070,13 @@ newton_root <- function(model, beta0, maxit = 500L, gtol = 1e-8, stol = 1e-10,
 
 
 ## =============================================================================
-## 5. Protocol design, starts, multistart fitting, selection, inference
+## 5. Simulation settings, starts, multistart fitting, selection, inference
 ## =============================================================================
 ## Starting values, multistart fitting, the deterministic selection rules and
-## the rescue sequence of the simulation protocol.
+## the rescue sequence of the simulation study. Functions with "protocol" in
+## their names follow the settings fixed before that study (Appendix S3).
 
-## Fixed design of the protocol: intercept,
+## Covariates of the simulation study: intercept,
 ## x1 = Phi^{-1}{0.05 + 0.90 (i - 1/2)/n}, and x2 = 1 at the indices
 ## floor((l - 1/2) n / k_n) + 1, l = 1, ..., k_n, k_n = floor(0.30 n + 1/2).
 ## Columns are neither centred nor rescaled.
@@ -1301,6 +1302,45 @@ fit_adjscore_protocol <- function(model, routine, rescue = NULL, ref = NULL,
        stage = if (is.null(sel)) "unresolved" else "rescue")
 }
 
+## For one coefficient there is no nuisance parameter. Compute the scalar
+## determinants as sums on the log scale, since the profile grid can extend
+## well beyond the point at which information weights underflow.
+.scalar_profile <- function(model, t, type, a) {
+  L <- model$link
+  if (!type %in% c("E", "O", "C") ||
+      !L$name %in% c("logit", "probit", "cloglog", "loglog"))
+    return(bp_eval(model, t, type, a, level = 0L)$value)
+  ll <- bp_eval(model, t, "ML", level = 0L)$value  # includes lambda L
+  if (!is.finite(ll)) return(-Inf)
+  x <- model$X[, 1L]
+  b <- L$base(t * x)
+  lsum <- function(v) {
+    u <- max(v)
+    if (is.finite(u)) u + log(sum(exp(v - u))) else u
+  }
+  lx <- 2 * log(abs(x))
+  li <- lsum(lx + log(model$m) + L$lomega(b)$l)
+  if (type == "E" || L$name == "logit") return(ll + a * li)
+  if (L$name == "probit") {
+    l1 <- log(L$psi1(b)$v)
+    l0 <- log(L$psi0(b)$v)
+    j <- b$eta > 0
+    l1[j] <- b$lg[j] - b$lG[j] + log(b$eta[j] + b$r1[j])
+    l0[!j] <- b$lg[!j] - b$lGb[!j] + log(b$r0[!j] - b$eta[!j])
+  } else {
+    # For cloglog, psi0 = z and psi1 = r1 (r1 - 1 + z), z = exp(eta).
+    w <- if (L$name == "cloglog") b else b$inner
+    j <- w$z < 0.5
+    v <- numeric(length(x))
+    v[j] <- w$eta[j] + log(horner(.cll_cN, w$z[j])) + 2 * log(w$r1[j])
+    v[!j] <- w$lg[!j] - w$lG[!j] + log(w$r1[!j] - 1 + w$z[!j])
+    l1 <- if (L$name == "cloglog") v else w$eta
+    l0 <- if (L$name == "cloglog") w$eta else v
+  }
+  lj <- lsum(c(lx + log(model$y) + l1, lx + log(model$n0) + l0))
+  ll + a * (if (type == "O") lj else 2 * li - lj)
+}
+
 ## Penalized-profile statistic for coordinate idx at value t:
 ## L(t) = 2{Q(beta_hat) - sup_{beta_-idx} Q(t, beta_-idx)}, with the full
 ## determinant at the constrained parameter. full_fit is the output of
@@ -1319,11 +1359,18 @@ profile_stat <- function(model, full_fit, idx, t, starts, rescue = NULL, maxit =
     return(list(stat = NA_real_, fit = NULL, flag = "unrestricted_missing"))
   fixed <- rep(NA_real_, model$p)
   fixed[idx] <- t
-  maxima <- do.call(rbind, lapply(full_fit$distinct, function(s) s$beta))
-  fc <- fit_criterion_protocol(model, full_fit$type, full_fit$a,
-                               routine = rbind(as.matrix(starts), maxima), rescue = rescue,
-                               maxit = maxit, maxit_rescue = maxit_rescue, gtol = gtol,
-                               ctol = ctol, fixed = fixed, info_scale = info_scale)
+  if (model$p == 1L) {
+    # With no nuisance parameter, the profile is the criterion itself.
+    q <- .scalar_profile(model, fixed, full_fit$type, full_fit$a)
+    fc <- list(selected = if (is.finite(q))
+      list(beta = fixed, value = q, accepted = TRUE))
+  } else {
+    maxima <- do.call(rbind, lapply(full_fit$distinct, function(s) s$beta))
+    fc <- fit_criterion_protocol(model, full_fit$type, full_fit$a,
+                                routine = rbind(as.matrix(starts), maxima), rescue = rescue,
+                                maxit = maxit, maxit_rescue = maxit_rescue, gtol = gtol,
+                                ctol = ctol, fixed = fixed, info_scale = info_scale)
+  }
   if (is.null(fc$selected)) return(list(stat = NA_real_, fit = fc, flag = "constrained_unresolved"))
   Q <- full_fit$selected$value
   flag <- if (fc$selected$value > Q + 1e-8 * (1 + abs(Q))) "unrestricted_unresolved" else "ok"
@@ -1361,6 +1408,7 @@ ray_starts <- function(beta_hat, d) {
   u <- d / sqrt(sum(d^2)); nb <- sqrt(sum(beta_hat^2))
   tt <- sort(unique(c(0.5, 1, 2, 4, 8, c(0.25, 0.5, 1, 2) * nb)))
   tt <- c(tt, -tt)
+  if (length(beta_hat) == 1L) return(matrix(beta_hat + tt * u, ncol = 1L))
   t(vapply(tt, function(t) beta_hat + t * u, numeric(length(beta_hat))))
 }
 fit_criterion_search <- function(model, type = "O", a = 0.5, routine, rescue = NULL, direction = NULL,
@@ -1382,11 +1430,10 @@ fit_criterion_search <- function(model, type = "O", a = 0.5, routine, rescue = N
 
 
 ## =============================================================================
-## 6. First-order biases, control variate, exact intercept-only means
+## 6. First-order biases and control variate
 ## =============================================================================
-## Formal first-order biases and displacement (Proposition 2), the control
-## variate of the protocol, and exact finite-sample means by enumeration for
-## intercept-only models.
+## First-order biases under expected and observed information (Theorem 3), their
+## difference, and the control variate of the simulations.
 
 ## First-order quantities at the true value beta0 for design X, totals m and
 ## link. With h_i = m_i omega_i x_i' i^{-1} x_i:
@@ -1427,107 +1474,6 @@ control_variate <- function(model, beta0) {
   inf <- bp_info(model, beta0)
   drop(solve(inf$expected, inf$score))
 }
-
-## ---------------------------------------------------------------------------
-## Intercept-only models: n Bernoulli observations with common predictor beta
-## are equivalent to one binomial observation with total n and t successes.
-## Criterion and first two derivatives, vectorized over beta.
-intercept_criterion <- function(beta, t, n, link, type = c("E", "O", "ML"),
-                                a = 0.5, deriv = 2L) {
-  type <- match.arg(type)
-  L <- if (is.character(link)) make_link(link) else link
-  b <- L$base(beta)
-  f <- cmul(t, b$lG) + cmul(n - t, b$lGb)
-  pd <- if (type == "O") deriv else 0L
-  p1 <- L$psi1(b, pd)
-  p0 <- L$psi0(b, pd)
-  K <- cmul(t, p1$v) + cmul(n - t, p0$v)              # observed information
-  f1 <- cmul(t, b$r1) - cmul(n - t, b$r0)
-  f2 <- -K
-  if (type == "E") {
-    lo <- L$lomega(b, p1$v, p0$v, deriv = 2L)
-    f <- f + a * (log(n) + lo$l)
-    f1 <- f1 + a * lo$d1
-    f2 <- f2 + a * lo$d2
-  } else if (type == "O") {
-    K1 <- cmul(t, p1$d1) + cmul(n - t, p0$d1)
-    K2 <- cmul(t, p1$d2) + cmul(n - t, p0$d2)
-    pos <- K > 0
-    f <- ifelse(pos, f + a * log(ifelse(pos, K, 1)), -Inf)
-    f1 <- f1 + a * K1 / K
-    f2 <- f2 + a * (K2 / K - (K1 / K)^2)
-  }
-  list(f = f, f1 = f1, f2 = f2, info = n * exp(L$lomega(b)$l))
-}
-
-## Global maximization in one dimension: grid on [lo, hi] (extended while the
-## best grid point lies on the boundary), golden-section refinement of every
-## grid-local maximum within its two neighbouring cells, then Newton polishing
-## on the derivative. Returns the highest refined maximum and the number of
-## distinct local maxima found.
-fit_intercept_only <- function(t, n, link, type = "E", a = 0.5, lo = -15, hi = 15,
-                               step = 0.02, gtol = 1e-10, max_extend = 6L) {
-  L <- if (is.character(link)) make_link(link) else link
-  crit <- function(bb, d = 0L) intercept_criterion(bb, t, n, L, type, a, d)
-  for (ext in 0:max_extend) {
-    grid <- seq(lo, hi, by = step)
-    fv <- crit(grid, 0L)$f
-    fv[!is.finite(fv)] <- -Inf
-    k <- which.max(fv)
-    if (k > 1L && k < length(grid)) break
-    w <- hi - lo
-    if (k == 1L) lo <- lo - w else hi <- hi + w
-  }
-  ng <- length(grid)
-  locmax <- which(fv[2:(ng - 1)] >= fv[1:(ng - 2)] & fv[2:(ng - 1)] >= fv[3:ng] &
-                    is.finite(fv[2:(ng - 1)])) + 1L
-  gr <- (sqrt(5) - 1) / 2
-  sols <- lapply(locmax, function(k) {
-    x1 <- grid[k - 1L]; x4 <- grid[k + 1L]
-    x2 <- x4 - gr * (x4 - x1); x3 <- x1 + gr * (x4 - x1)
-    f2 <- crit(x2)$f; f3 <- crit(x3)$f
-    for (it in 1:60) {
-      if (f2 >= f3) { x4 <- x3; x3 <- x2; f3 <- f2; x2 <- x4 - gr * (x4 - x1); f2 <- crit(x2)$f }
-      else { x1 <- x2; x2 <- x3; f2 <- f3; x3 <- x1 + gr * (x4 - x1); f3 <- crit(x3)$f }
-    }
-    x <- (x1 + x4) / 2
-    cv <- crit(x, 2L)
-    for (it in 1:20) {
-      if (!isTRUE(cv$f2 < 0)) break
-      std <- abs(cv$f1) / sqrt(cv$info)
-      if (!is.finite(std) || std < gtol) break
-      xn <- x - cv$f1 / cv$f2
-      cn <- crit(xn, 2L)
-      if (!is.finite(cn$f) || !isTRUE(abs(cn$f1) / sqrt(cn$info) < std)) break
-      x <- xn; cv <- cn
-    }
-    c(beta = x, value = cv$f, std_grad = abs(cv$f1) / sqrt(cv$info), f2 = cv$f2)
-  })
-  S <- do.call(rbind, sols)
-  best <- which.max(S[, "value"])
-  nd <- length(distinct_solutions(as.list(S[, "beta"])))
-  list(beta = unname(S[best, "beta"]), value = unname(S[best, "value"]),
-       std_grad = unname(S[best, "std_grad"]), f2 = unname(S[best, "f2"]),
-       n_local = nd, all = S)
-}
-
-## Exact mean of the selected maximizer in the intercept-only model with n
-## Bernoulli observations and true predictor eta0, by enumeration of the
-## response total t = 0, ..., n. Returns the exact bias, the estimates, the
-## binomial probabilities and diagnostics.
-exact_bias_intercept <- function(link, eta0, n, type = c("E", "O"), a = 0.5, ...) {
-  type <- match.arg(type)
-  L <- if (is.character(link)) make_link(link) else link
-  pr <- L$prob(eta0)
-  w <- dbinom(0:n, n, pr)
-  fits <- lapply(0:n, function(t) fit_intercept_only(t, n, L, type, a, ...))
-  est <- vapply(fits, function(f) f$beta, 0)
-  list(bias = sum(w * est) - eta0, estimates = est, weights = w,
-       max_std_grad = max(vapply(fits, function(f) f$std_grad, 0)),
-       max_f2 = max(vapply(fits, function(f) f$f2, 0)),
-       max_local = max(vapply(fits, function(f) f$n_local, 0L)))
-}
-
 
 ## =============================================================================
 ## 7. Separation by linear programming
@@ -1755,6 +1701,7 @@ profile_set <- function(model, fit, idx, starts, rescue = NULL, level = 0.95,
     gL[i]
   }
   inward <- function() {
+    if (model$p == 1L) return(invisible(NULL))
     for (side in c(1, -1)) {
       ix <- which(side * gu >= 0)
       ix <- ix[order(side * gu[ix], decreasing = TRUE)]          # outermost first
@@ -1896,7 +1843,7 @@ svd_factor <- function(X, k) {
   list(logdet = 2 * sum(log(s$d)), cond = (max(s$d) / min(s$d))^2,
        isqrt = s$v %*% (t(s$v) / s$d), Z = Z, q = rowSums(Z * Z))
 }
-stable_reevaluation <- function(model, beta, kind = c("E", "O", "ML", "A"), a = 0.5) {
+stable_reevaluation <- function(model, beta, kind = c("E", "O", "C", "ML", "A"), a = 0.5) {
   kind <- match.arg(kind)
   X <- model$X; y <- model$y; n0 <- model$n0; L <- model$link
   b <- L$base(drop(X %*% beta))
@@ -1924,15 +1871,24 @@ stable_reevaluation <- function(model, beta, kind = c("E", "O", "ML", "A"), a = 
   }
   val <- sum(cmul(y, b$lG)) + sum(cmul(n0, b$lGb))
   g <- drop(crossprod(X, u)); H <- -crossprod(X, w * X)
-  if (kind %in% c("E", "O")) {
-    if (kind == "E") { fK <- fi; c1 <- cmul(k, lo$d1); c2 <- cmul(k, lo$d2 + lo$d1^2) } else {
-      if (is.null(fj)) return(list(ok = FALSE, reason = "SVD of diag(sqrt(w)) X failed"))
-      fK <- fj; c1 <- cmul(y, p1$d1) + cmul(n0, p0$d1); c2 <- cmul(y, p1$d2) + cmul(n0, p0$d2)
-    }
+  if (model$lambda > 0) {
+    lm <- model$lambda * model$m
+    val <- val + sum(lm * (b$lG + b$lGb))
+    g <- g + drop(crossprod(X, lm * (b$r1 - b$r0)))
+    H <- H - crossprod(X, (lm * (p1$v + p0$v)) * X)
+  }
+  add_logdet <- function(fK, c1, c2, mult) {            # adds mult * log det K
     Q <- tcrossprod(fK$Z)
-    val <- val + a * fK$logdet
-    g <- g + a * drop(crossprod(X, c1 * fK$q))
-    H <- H + a * (crossprod(X, (c2 * fK$q) * X) - crossprod(c1 * X, (Q * Q) %*% (c1 * X)))
+    val <<- val + mult * fK$logdet
+    g <<- g + mult * drop(crossprod(X, c1 * fK$q))
+    H <<- H + mult * (crossprod(X, (c2 * fK$q) * X) - crossprod(c1 * X, (Q * Q) %*% (c1 * X)))
+  }
+  if (kind %in% c("E", "C"))
+    add_logdet(fi, cmul(k, lo$d1), cmul(k, lo$d2 + lo$d1^2), if (kind == "C") 2 * a else a)
+  if (kind %in% c("O", "C")) {
+    if (is.null(fj)) return(list(ok = FALSE, reason = "SVD of diag(sqrt(w)) X failed"))
+    add_logdet(fj, cmul(y, p1$d1) + cmul(n0, p0$d1), cmul(y, p1$d2) + cmul(n0, p0$d2),
+               if (kind == "C") -a else a)
   }
   H <- (H + t(H)) / 2
   ev <- eigen(H, symmetric = TRUE, only.values = TRUE)$values
@@ -1947,22 +1903,32 @@ stable_reevaluation <- function(model, beta, kind = c("E", "O", "ML", "A"), a = 
 ## 10. Data analysis interface
 ## =============================================================================
 ## obsinfo_fit(formula, data, link, method) fits a binomial-response GLM by
-##   method "O"  l + a log det j   (observed-information penalty; a = 1/2)
-##          "E"  l + a log det i   (expected-information penalty; Jeffreys-type)
-##          "A"  Firth's adjusted score S + A = 0 (mean bias reduction)
+##   method "O"  l + a log det j                 (observed information)
+##          "E"  l + a log det i                 (expected information, Jeffreys-type)
+##          "C"  l + 2a log det i - a log det j  (combined penalty, P* at a = 1/2)
+##          "A"  Firth's adjusted score S + A = 0
 ##          "ML" maximum likelihood (overlap data only)
-## with the protocol's multistart search, rescue sequence, acceptance checks
-## and selection rules. The response is binary (0/1, logical or a two-level
-## factor whose second level is the event) or cbind(successes, failures).
+## with a = 1/2 by default. A positive lambda adds lambda L to the criterion of
+## any method except "A". Thus method = "C" with lambda = 1/N^2, N the total
+## number of trials, maximizes the criterion of Theorem 4. The combined penalty
+## is not available for cauchit, where its criterion is unbounded.
+## The search uses several starting values and, under separation, further ones
+## along a separating direction. The highest local maximum found is selected and
+## summary() lists all distinct maxima with their criterion values. A search
+## cannot guarantee the global maximum: when two rows of the model matrix are
+## close, a higher maximum with very large coefficients can be missed (Section 1
+## of the article). Supply values of that kind in `starts`, a matrix with one
+## column per coefficient (or a single vector) on the original scale.
+## The response is binary (0/1, logical or a two-level factor whose second level
+## is the event) or cbind(successes, failures). Offsets are not supported.
 ## With scale = TRUE (default) every non-constant column of the model matrix is
 ## divided by its standard deviation before fitting and the estimates are
-## transformed back: the four estimators are equivariant under this
-## reparametrization (the penalties change by a constant), so the estimates
-## are unchanged and only the start set, defined on the scaled coefficients,
-## is adapted to the units of the covariates. Starts: 0, +-2 e_r and 2 Z_k,
-## k = 1, ..., 10, with Z a 50 x p matrix of N(0, 1) draws from `seed` (the
-## random-number state of the session is restored); rescue starts 4 Z_k,
-## k = 11, ..., 50. For "O" and "A" the "E" estimate is an additional start,
+## transformed back. The penalties change by a constant. Starting values,
+## distances between roots and numerical tolerances use the working scale.
+## Starts: 0, +-2 e_r and 2 Z_k, k = 1, ..., 10, with Z a 50 x p
+## matrix of N(0, 1) draws from `seed` (the random-number state of the session
+## is restored); rescue starts 4 Z_k, k = 11, ..., 50, used only if no maximum
+## was accepted. For "O", "C" and "A" the "E" estimate is an additional start,
 ## and the reference for selecting among adjusted-score roots.
 ## Standard errors are from the inverse expected information at the estimate.
 ## confint() gives penalized-profile (or likelihood-ratio, for "ML") sets by
@@ -1982,17 +1948,29 @@ with_seed <- function(seed, expr) {
 }
 
 obsinfo_fit <- function(formula, data, link = c("probit", "logit", "cloglog", "loglog", "cauchit"),
-                        method = c("O", "E", "A", "ML"), a = 0.5, scale = TRUE, seed = 1L,
-                        maxit = 500L, maxit_rescue = 2000L) {
+                        method = c("O", "E", "C", "A", "ML"), a = 0.5, lambda = 0, starts = NULL,
+                        scale = TRUE, seed = 1L, maxit = 500L, maxit_rescue = 2000L) {
   link <- match.arg(link); method <- match.arg(method)
+  if (method %in% c("E", "O", "C") &&
+      (!is.numeric(a) || length(a) != 1L || !is.finite(a) || a <= 0))
+    stop("a must be a single positive finite number for a determinant penalty")
+  if (method == "A" && !identical(as.numeric(lambda), 0))
+    stop("lambda applies to the penalized likelihoods, not to the adjusted score")
+  if (method == "C" && link == "cauchit")
+    stop("the combined penalty is not available for the cauchit link: its criterion is unbounded")
   cl <- match.call()
   mf <- model.frame(formula, data, na.action = na.omit)
   tt <- attr(mf, "terms")
+  if (!is.null(model.offset(mf))) stop("obsinfo_fit does not support formula offsets")
   X <- model.matrix(tt, mf)
+  coding <- attr(X, "contrasts")
   Y <- model.response(mf)
   if (is.matrix(Y)) {
     if (ncol(Y) != 2L) stop("a matrix response must be cbind(successes, failures)")
-    y <- as.numeric(Y[, 1]); m <- as.numeric(Y[, 1] + Y[, 2])
+    if (!(is.numeric(Y) || is.logical(Y)) || any(!is.finite(Y)) ||
+        any(Y < 0) || any(Y != round(Y)))
+      stop("successes and failures must be finite nonnegative integers")
+    y <- as.numeric(Y[, 1]); m <- y + as.numeric(Y[, 2])
   } else {
     y <- if (is.factor(Y)) {
       if (nlevels(Y) != 2L) stop("a factor response must have two levels")
@@ -2002,24 +1980,34 @@ obsinfo_fit <- function(formula, data, link = c("probit", "logit", "cloglog", "l
     m <- rep(1, length(y))
   }
   keep <- m > 0                                         # rows with no trials contribute nothing
+  if (!any(keep)) stop("the model needs at least one trial")
+  if (!ncol(X)) stop("the model needs at least one coefficient")
   X <- X[keep, , drop = FALSE]; y <- y[keep]; m <- m[keep]
   p <- ncol(X); cn <- colnames(X)
   if (qr(X)$rank < p) stop("the model matrix does not have full column rank")
   d <- if (scale) apply(X, 2, function(x) { s <- sd(x); if (is.finite(s) && s > 0) s else 1 }) else rep(1, p)
   Xs <- sweep(X, 2, d, "/")
-  mod <- bp_model(Xs, y, m, link)
+  mod <- bp_model(Xs, y, m, link, lambda)
   sep <- separation_check(X, y, m)
-  if (method == "ML" && sep$category %in% c("complete", "quasi-complete"))
+  if (method == "ML" && lambda == 0 && sep$category %in% c("complete", "quasi-complete"))
     stop("the maximum likelihood estimate does not exist: the data show ", sep$category, " separation")
   st <- protocol_starts(p, with_seed(seed, matrix(rnorm(50 * p), 50, p)))
   dir <- separation_direction(sep)                      # direction on the scaled coefficients
   if (!is.null(dir)) dir <- dir * d
-  fE <- if (method != "ML") fit_criterion_search(mod, "E", if (method == "E") a else 0.5, st$routine, st$rescue, dir,
+  first <- st$routine
+  if (!is.null(starts)) {
+    if (!is.matrix(starts)) starts <- matrix(starts, nrow = 1L)
+    if (ncol(starts) != p || !is.numeric(starts) || !all(is.finite(starts)))
+      stop("starts must be numeric with one column per coefficient (", p, ")")
+    first <- rbind(first, sweep(unname(starts), 2, d, "*"))
+  }
+  fE <- if (method != "ML") fit_criterion_search(mod, "E", if (method == "E") a else 0.5, first, st$rescue, dir,
                                                  maxit = maxit, maxit_rescue = maxit_rescue)
   refE <- if (!is.null(fE$selected)) fE$selected$beta
-  routine <- if (method %in% c("O", "A")) rbind(st$routine, refE) else st$routine
+  routine <- if (method %in% c("O", "C", "A")) rbind(first, refE) else first
   f <- switch(method, E = fE,
               O = fit_criterion_search(mod, "O", a, routine, st$rescue, dir, maxit = maxit, maxit_rescue = maxit_rescue),
+              C = fit_criterion_search(mod, "C", a, routine, st$rescue, dir, maxit = maxit, maxit_rescue = maxit_rescue),
               ML = fit_criterion_protocol(mod, "ML", a, routine, st$rescue, maxit = maxit, maxit_rescue = maxit_rescue),
               A = fit_adjscore_protocol(mod, routine, st$rescue, ref = refE, maxit = maxit, maxit_rescue = maxit_rescue))
   sel <- f$selected
@@ -2027,8 +2015,14 @@ obsinfo_fit <- function(formula, data, link = c("probit", "logit", "cloglog", "l
   gam <- if (resolved) sel$beta else rep(NA_real_, p)
   beta <- setNames(gam / d, cn)
   vc <- matrix(NA_real_, p, p, dimnames = list(cn, cn))
-  diag_info <- list(stage = f$stage, n_accepted = f$n_accepted, n_distinct = f$n_distinct,
-                    values_distinct = if (method != "A") vapply(f$distinct, function(s) s$value, 0))
+  shift <- if (method %in% c("E", "O", "C")) 2 * a * sum(log(d)) else 0     # Q(beta) = Q(gamma) + shift
+  # All distinct maxima (or roots) found, on the original scale.
+  solutions <- do.call(rbind, lapply(f$distinct, function(s) c(s$beta / d, if (method != "A") s$value + shift)))
+  if (!is.null(solutions)) {
+    dimnames(solutions) <- list(NULL, c(cn, if (method != "A") "criterion"))
+    if (method != "A") solutions <- solutions[order(-solutions[, "criterion"]), , drop = FALSE]
+  }
+  diag_info <- list(stage = f$stage, n_accepted = f$n_accepted, n_distinct = f$n_distinct, solutions = solutions)
   ree <- NULL
   if (resolved) {
     b <- mod$link$base(drop(Xs %*% gam))
@@ -2047,21 +2041,25 @@ obsinfo_fit <- function(formula, data, link = c("probit", "logit", "cloglog", "l
       diag_info$reevaluation <- if (!ree$ok) "failed" else if (ree$accept) "agree" else "disagree"
     }
   } else warning("no accepted ", if (method == "A") "root" else "maximum", " was found; see $fit for the candidates")
-  shift <- if (method %in% c("E", "O")) 2 * a * sum(log(d)) else 0     # Q(beta) = Q(gamma) + shift
-  structure(list(call = cl, terms = tt, xlevels = .getXlevels(tt, mf), link = link, method = method, a = a,
-                 coefficients = beta, vcov = vc, se = sqrt(diag(vc)), resolved = resolved,
+  structure(list(call = cl, terms = tt, xlevels = .getXlevels(tt, mf), contrasts = coding,
+                 link = link, method = method, a = a,
+                 lambda = lambda, coefficients = beta, vcov = vc, se = sqrt(diag(vc)), resolved = resolved,
                  value = if (resolved && method != "A") sel$value + shift else NA_real_,
-                 loglik = if (resolved) bp_eval(mod, gam, "ML", a, 0L)$value else NA_real_,
+                 loglik = if (resolved) bp_eval(mod, gam, "ML", a, 0L)$loglik else NA_real_,
                  separation = sep$category, separation_detail = sep, diagnostics = diag_info, reevaluation = ree,
                  n = length(y), trials = sum(m), y = y, m = m, scale = d, seed = seed,
                  model = mod, fit = f, starts = rbind(routine, f$ray_starts), rescue = st$rescue),
             class = "obsinfo")
 }
 
-obsinfo_method_label <- function(x) switch(x$method,
-  O = sprintf("penalized likelihood l + %g log det j (observed information)", x$a),
-  E = sprintf("penalized likelihood l + %g log det i (expected information)", x$a),
-  A = "Firth's adjusted score (mean bias reduction)", ML = "maximum likelihood")
+obsinfo_method_label <- function(x) {
+  label <- switch(x$method,
+    O = sprintf("penalized likelihood l + %g log det j (observed information)", x$a),
+    E = sprintf("penalized likelihood l + %g log det i (expected information)", x$a),
+    C = sprintf("penalized likelihood l + %g log det i - %g log det j (combined penalty)", 2 * x$a, x$a),
+    A = "Firth's adjusted score (mean bias reduction)", ML = "maximum likelihood")
+  if (x$lambda > 0) paste0(label, sprintf(", with %.4g L added", x$lambda)) else label
+}
 
 print.obsinfo <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   cat("Call:\n"); print(x$call)
@@ -2070,6 +2068,9 @@ print.obsinfo <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   cat("\nCoefficients:\n")
   print.default(format(x$coefficients, digits = digits), print.gap = 2L, quote = FALSE)
   cat(sprintf("\n%d observations; separation: %s\n", x$n, x$separation))
+  if (x$diagnostics$n_distinct > 1)
+    cat(sprintf("%d distinct %s were found; see summary().\n", x$diagnostics$n_distinct,
+                if (x$method == "A") "roots" else "local maxima"))
   invisible(x)
 }
 
@@ -2094,10 +2095,12 @@ print.summary.obsinfo <- function(x, digits = max(3L, getOption("digits") - 3L),
   if (x$method != "A") cat(sprintf("Penalized log-likelihood %.6g; log-likelihood %.6g\n", x$value, x$loglik)) else
     cat(sprintf("Log-likelihood at the root %.6g\n", x$loglik))
   sol <- if (x$method == "A") "roots" else "local maxima"
-  cat(sprintf("Distinct accepted %s: %d (%s stage)", sol, dg$n_distinct, dg$stage))
-  if (dg$n_distinct > 1 && x$method != "A")
-    cat(sprintf("; criterion values %s; the highest is selected", paste(signif(sort(dg$values_distinct, TRUE), 8), collapse = ", ")))
-  cat("\n")
+  cat(sprintf("Distinct accepted %s: %d (%s stage)\n", sol, dg$n_distinct, dg$stage))
+  if (dg$n_distinct > 1) {
+    print(dg$solutions, digits = digits + 2L)
+    cat(if (x$method == "A") "The root nearest the expected-information estimate is selected.\n" else
+      "The highest maximum found is selected.\n")
+  }
   if (x$method == "A") cat(sprintf("Max standardized residual %.1e\n", dg$std_resid_max)) else
     cat(sprintf("Max standardized gradient %.1e; largest Hessian eigenvalue %.3g\n", dg$std_grad_max, dg$lambda_max))
   cat(sprintf("Condition numbers of i and j: %.3g, %.3g", dg$cond_i, dg$cond_j))
@@ -2112,14 +2115,17 @@ predict.obsinfo <- function(object, newdata = NULL, type = c("link", "response")
   type <- match.arg(type)
   X <- if (is.null(newdata)) object$model$X * rep(object$scale, each = nrow(object$model$X)) else {
     tt <- delete.response(object$terms)
-    model.matrix(tt, model.frame(tt, newdata, na.action = na.pass, xlev = object$xlevels))
+    model.matrix(tt, model.frame(tt, newdata, na.action = na.pass, xlev = object$xlevels),
+                 contrasts.arg = object$contrasts)
   }
+  if (!identical(colnames(X), names(object$coefficients)))
+    stop("prediction columns do not match the fitted model")
   eta <- drop(X %*% object$coefficients)
   if (type == "link") eta else make_link(object$link)$prob(eta)
 }
 
 ## Confidence sets for the coefficients `parm` (names or indices): type
-## "profile" (penalized-profile sets for "O" and "E",
+## "profile" (penalized-profile sets for "O", "E" and "C",
 ## likelihood-ratio sets for "ML") or "wald". Returns the interval for each
 ## coefficient; for a disconnected set its hull, with every component in
 ## attr(, "components") and a warning. starts = "warm" uses only the
